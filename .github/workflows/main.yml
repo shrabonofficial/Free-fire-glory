@@ -1,4 +1,4 @@
-name: FF Guild Glory Bot (Always-On)
+name: FF Guild Glory Bot (Always-On + Public Web Panel)
 
 on:
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y git curl
+          sudo apt-get install -y git curl wget
 
       # ─────────────────────────────────────────────
       # 2. Clone & install bot
@@ -48,50 +48,117 @@ jobs:
           pip install -r requirements.txt
 
       # ─────────────────────────────────────────────
-      # 3. Run bot (detached) + keep-alive loop
+      # 3. Download Cloudflare Tunnel binary
       # ─────────────────────────────────────────────
-      - name: Run bot with keep-alive
+      - name: Download cloudflared
+        run: |
+          curl -L --retry 3 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o cloudflared
+          chmod +x cloudflared
+          ./cloudflared --version
+
+      # ─────────────────────────────────────────────
+      # 4. Run bot + tunnel + keep-alive loop
+      # ─────────────────────────────────────────────
+      - name: Run bot with public tunnel & keep-alive
         env:
           PORT: 20000
         run: |
           cd bot
 
-          # Bot কে সম্পূর্ণ detached করে চালু করা হচ্ছে
+          # ── Bot চালু (detached) ──
           setsid nohup python app.py > bot.log 2>&1 < /dev/null &
           BOT_PID=$!
           echo "🚀 Bot started | PID=$BOT_PID | PORT=20000"
           sleep 15
 
+          # ── Cloudflare Tunnel চালু (detached) ──
+          cd ..
+          setsid nohup ./cloudflared tunnel --url http://localhost:20000 --no-autoupdate \
+            > tunnel.log 2>&1 < /dev/null &
+          TUNNEL_PID=$!
+          echo "🌐 Tunnel starting | PID=$TUNNEL_PID"
+
+          # ── Public URL বের করার জন্য অপেক্ষা ──
+          PUBLIC_URL=""
+          for i in $(seq 1 30); do
+            PUBLIC_URL=$(grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' tunnel.log | head -n 1 || true)
+            if [ -n "$PUBLIC_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          echo "============================================================"
+          if [ -n "$PUBLIC_URL" ]; then
+            echo "🌐 PUBLIC PANEL URL : $PUBLIC_URL"
+            echo "📊 Dashboard        : $PUBLIC_URL/dashboard"
+            echo "🎛️  Live Console    : $PUBLIC_URL/index"
+          else
+            echo "⚠️  Public URL পাওয়া যায়নি — tunnel.log চেক করুন"
+            cat tunnel.log | tail -n 30
+          fi
+          echo "============================================================"
+
+          # ── GitHub Actions Summary তে URL দেখানো ──
+          if [ -n "$PUBLIC_URL" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "## 🌐 Bot Public Panel"
+              echo ""
+              echo "| Page | URL |"
+              echo "|------|-----|"
+              echo "| **Home** | [$PUBLIC_URL]($PUBLIC_URL) |"
+              echo "| **Dashboard** | [$PUBLIC_URL/dashboard]($PUBLIC_URL/dashboard) |"
+              echo "| **Live Console** | [$PUBLIC_URL/index]($PUBLIC_URL/index) |"
+              echo ""
+              echo "> ⏳ এই লিংক চলতি job শেষ হওয়া পর্যন্ত (প্রায় ৫ঘ ৫০মি) সক্রিয় থাকবে।"
+              echo "> নতুন job শুরু হলে নতুন URL তৈরি হবে।"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # ── Keep-Alive Loop ──
+          cd bot
           START_TS=$(date +%s)
-          MAX_MINUTES=345      # 5h 45m — timeout এর 10 মিনিট আগে graceful exit
+          MAX_MINUTES=345
 
           while true; do
             NOW=$(date +%s)
             ELAPSED=$(( (NOW - START_TS) / 60 ))
 
-            # ── Timeout protection ──
             if [ "$ELAPSED" -ge "$MAX_MINUTES" ]; then
               echo "⏰ Reached ${ELAPSED}m → graceful exit (re-trigger হবে)"
               break
             fi
 
-            # ── Bot alive check + auto-restart ──
+            # Bot alive?
             if ! kill -0 "$BOT_PID" 2>/dev/null; then
               echo "⚠️  [$(date +%H:%M:%S)] Bot died! Restarting..."
               setsid nohup python app.py >> bot.log 2>&1 < /dev/null &
               BOT_PID=$!
-              echo "🔄 Restarted | New PID=$BOT_PID"
+              echo "🔄 Bot restarted | New PID=$BOT_PID"
             else
-              echo "✅ [$(date +%H:%M:%S)] alive | PID=$BOT_PID | elapsed=${ELAPSED}m"
+              echo "✅ [$(date +%H:%M:%S)] Bot alive | PID=$BOT_PID | elapsed=${ELAPSED}m"
             fi
 
-            # ── Recent logs ──
+            # Tunnel alive?
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "⚠️  [$(date +%H:%M:%S)] Tunnel died! Restarting..."
+              cd ..
+              setsid nohup ./cloudflared tunnel --url http://localhost:20000 --no-autoupdate \
+                >> tunnel.log 2>&1 < /dev/null &
+              TUNNEL_PID=$!
+              echo "🔄 Tunnel restarted | New PID=$TUNNEL_PID"
+              cd bot
+            fi
+
+            echo "🔗 URL: ${PUBLIC_URL:-N/A}"
             tail -n 3 bot.log 2>/dev/null || true
             sleep 60
           done
 
       # ─────────────────────────────────────────────
-      # 4. Self re-trigger → infinite chain
+      # 5. Self re-trigger → infinite chain
       # ─────────────────────────────────────────────
       - name: Re-trigger next run (infinite keep-alive)
         if: always()
@@ -114,13 +181,15 @@ jobs:
           fi
 
       # ─────────────────────────────────────────────
-      # 5. Logs (debugging এর জন্য)
+      # 6. Logs upload
       # ─────────────────────────────────────────────
-      - name: Upload bot logs
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bot-log-${{ github.run_id }}
-          path: bot/bot.log
+          name: bot-logs-${{ github.run_id }}
+          path: |
+            bot/bot.log
+            tunnel.log
           retention-days: 2
           if-no-files-found: ignore
