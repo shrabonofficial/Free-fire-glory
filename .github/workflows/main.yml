@@ -1,195 +1,54 @@
-name: FF Guild Glory Bot (Always-On + Public Web Panel)
+name: Build KPM
 
 on:
-  workflow_dispatch:
-  schedule:
-    - cron: '*/30 * * * *'   # প্রতি ৩০ মিনিটে safety-net trigger
   push:
     branches: [ main ]
-
-# একসাথে একটাই job চলবে — duplicate prevent
-concurrency:
-  group: ff-guild-bot-singleton
-  cancel-in-progress: false
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
-  run-bot:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 355        # GitHub-এর ৬ ঘণ্টা limit এর আগে
 
     steps:
-      # ─────────────────────────────────────────────
-      # 1. Setup
-      # ─────────────────────────────────────────────
-      - name: Checkout runner repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install system packages
+      - name: Install AArch64 toolchain
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y git curl wget
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu xxd
 
-      # ─────────────────────────────────────────────
-      # 2. Clone & install bot
-      # ─────────────────────────────────────────────
-      - name: Clone bot repository
+      - name: Clone KernelPatch SDK
         run: |
-          git clone https://github.com/mahbub-shaon/ff-guild-glory-bot-.git bot
+          git clone --depth=1 https://github.com/bmax121/KernelPatch.git /tmp/KernelPatch
 
-      - name: Install Python dependencies
+      - name: Build payload (if needed)
         run: |
-          cd bot
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          if [ -f payload.c ] && [ -f payload.lds ]; then
+            aarch64-linux-gnu-gcc -c payload.c -o payload.o \
+              -ffreestanding -fPIC -O2 -nostdlib -march=armv8-a \
+              -fno-stack-protector -fno-builtin -I.
+            aarch64-linux-gnu-ld -T payload.lds -o payload.elf payload.o
+            aarch64-linux-gnu-objcopy -O binary payload.elf payload.bin
+            xxd -i payload.bin | \
+              sed 's/unsigned char/static const unsigned char/; s/unsigned int/static const unsigned int/' \
+              > payload_bin.h
+          fi
 
-      # ─────────────────────────────────────────────
-      # 3. Download Cloudflare Tunnel binary
-      # ─────────────────────────────────────────────
-      - name: Download cloudflared
-        run: |
-          curl -L --retry 3 \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            -o cloudflared
-          chmod +x cloudflared
-          ./cloudflared --version
-
-      # ─────────────────────────────────────────────
-      # 4. Run bot + tunnel + keep-alive loop
-      # ─────────────────────────────────────────────
-      - name: Run bot with public tunnel & keep-alive
+      - name: Build KPM
         env:
-          PORT: 20000
+          KP_DIR: /tmp/KernelPatch
         run: |
-          cd bot
+          chmod +x build_kpm.sh
+          ./build_kpm.sh
 
-          # ── Bot চালু (detached) ──
-          setsid nohup python app.py > bot.log 2>&1 < /dev/null &
-          BOT_PID=$!
-          echo "🚀 Bot started | PID=$BOT_PID | PORT=20000"
-          sleep 15
-
-          # ── Cloudflare Tunnel চালু (detached) ──
-          cd ..
-          setsid nohup ./cloudflared tunnel --url http://localhost:20000 --no-autoupdate \
-            > tunnel.log 2>&1 < /dev/null &
-          TUNNEL_PID=$!
-          echo "🌐 Tunnel starting | PID=$TUNNEL_PID"
-
-          # ── Public URL বের করার জন্য অপেক্ষা ──
-          PUBLIC_URL=""
-          for i in $(seq 1 30); do
-            PUBLIC_URL=$(grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' tunnel.log | head -n 1 || true)
-            if [ -n "$PUBLIC_URL" ]; then
-              break
-            fi
-            sleep 2
-          done
-
-          echo "============================================================"
-          if [ -n "$PUBLIC_URL" ]; then
-            echo "🌐 PUBLIC PANEL URL : $PUBLIC_URL"
-            echo "📊 Dashboard        : $PUBLIC_URL/dashboard"
-            echo "🎛️  Live Console    : $PUBLIC_URL/index"
-          else
-            echo "⚠️  Public URL পাওয়া যায়নি — tunnel.log চেক করুন"
-            cat tunnel.log | tail -n 30
-          fi
-          echo "============================================================"
-
-          # ── GitHub Actions Summary তে URL দেখানো ──
-          if [ -n "$PUBLIC_URL" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
-            {
-              echo "## 🌐 Bot Public Panel"
-              echo ""
-              echo "| Page | URL |"
-              echo "|------|-----|"
-              echo "| **Home** | [$PUBLIC_URL]($PUBLIC_URL) |"
-              echo "| **Dashboard** | [$PUBLIC_URL/dashboard]($PUBLIC_URL/dashboard) |"
-              echo "| **Live Console** | [$PUBLIC_URL/index]($PUBLIC_URL/index) |"
-              echo ""
-              echo "> ⏳ এই লিংক চলতি job শেষ হওয়া পর্যন্ত (প্রায় ৫ঘ ৫০মি) সক্রিয় থাকবে।"
-              echo "> নতুন job শুরু হলে নতুন URL তৈরি হবে।"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          # ── Keep-Alive Loop ──
-          cd bot
-          START_TS=$(date +%s)
-          MAX_MINUTES=345
-
-          while true; do
-            NOW=$(date +%s)
-            ELAPSED=$(( (NOW - START_TS) / 60 ))
-
-            if [ "$ELAPSED" -ge "$MAX_MINUTES" ]; then
-              echo "⏰ Reached ${ELAPSED}m → graceful exit (re-trigger হবে)"
-              break
-            fi
-
-            # Bot alive?
-            if ! kill -0 "$BOT_PID" 2>/dev/null; then
-              echo "⚠️  [$(date +%H:%M:%S)] Bot died! Restarting..."
-              setsid nohup python app.py >> bot.log 2>&1 < /dev/null &
-              BOT_PID=$!
-              echo "🔄 Bot restarted | New PID=$BOT_PID"
-            else
-              echo "✅ [$(date +%H:%M:%S)] Bot alive | PID=$BOT_PID | elapsed=${ELAPSED}m"
-            fi
-
-            # Tunnel alive?
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              echo "⚠️  [$(date +%H:%M:%S)] Tunnel died! Restarting..."
-              cd ..
-              setsid nohup ./cloudflared tunnel --url http://localhost:20000 --no-autoupdate \
-                >> tunnel.log 2>&1 < /dev/null &
-              TUNNEL_PID=$!
-              echo "🔄 Tunnel restarted | New PID=$TUNNEL_PID"
-              cd bot
-            fi
-
-            echo "🔗 URL: ${PUBLIC_URL:-N/A}"
-            tail -n 3 bot.log 2>/dev/null || true
-            sleep 60
-          done
-
-      # ─────────────────────────────────────────────
-      # 5. Self re-trigger → infinite chain
-      # ─────────────────────────────────────────────
-      - name: Re-trigger next run (infinite keep-alive)
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "🔁 Dispatching next run..."
-          RESPONSE=$(curl -s -w "\nHTTP_CODE:%{http_code}" -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" \
-            -d '{"ref":"main"}')
-          echo "$RESPONSE"
-
-          if echo "$RESPONSE" | grep -q "HTTP_CODE:204"; then
-            echo "✅ Next run queued — chain continues"
-          else
-            echo "⚠️  Dispatch may have failed — cron backup will retry in 30m"
-          fi
-
-      # ─────────────────────────────────────────────
-      # 6. Logs upload
-      # ─────────────────────────────────────────────
-      - name: Upload logs
-        if: always()
+      - name: Upload KPM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bot-logs-${{ github.run_id }}
+          name: main-kpm
           path: |
-            bot/bot.log
-            tunnel.log
-          retention-days: 2
-          if-no-files-found: ignore
+            build/main.kpm
+            dist/main.kpm
+          if-no-files-found: warn
